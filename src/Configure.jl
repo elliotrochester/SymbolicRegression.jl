@@ -129,6 +129,8 @@ end
 function move_functions_to_workers(
     procs, options::AbstractOptions, dataset::Dataset{T,L}, verbosity
 ) where {T,L}
+    remote_procs = filter(!=(Distributed.myid()), procs)
+    isempty(remote_procs) && return nothing
     # All the types of functions we need to move to workers:
     function_sets = (
         :unaops,
@@ -200,16 +202,16 @@ function move_functions_to_workers(
         end
         for op in ops
             try
-                test_function_on_workers(example_inputs, op, procs)
+                test_function_on_workers(example_inputs, op, remote_procs)
             catch e
                 undefined_on_workers = isa(e.captured.ex, UndefVarError)
                 if undefined_on_workers
-                    copy_definition_to_workers(op, procs, options, verbosity)
+                    copy_definition_to_workers(op, remote_procs, options, verbosity)
                 else
                     throw(e)
                 end
             end
-            test_function_on_workers(example_inputs, op, procs)
+            test_function_on_workers(example_inputs, op, remote_procs)
         end
     end
 end
@@ -273,6 +275,8 @@ function import_module_on_workers(
     @nospecialize(worker_imports::Union{Vector{Symbol},Nothing}),
     verbosity,
 )
+    remote_procs = filter(!=(Distributed.myid()), procs)
+    isempty(remote_procs) && return nothing
     loaded_modules_head_worker = [k.name for (k, _) in Base.loaded_modules]
 
     included_as_local = "SymbolicRegression" ∉ loaded_modules_head_worker
@@ -316,7 +320,7 @@ function import_module_on_workers(
     else
         @info "Importing SymbolicRegression on workers as well as extensions $(join(relevant_extensions, ',' * ' '))."
     end
-    @everywhere procs Core.eval(Core.Main, $expr)
+    @everywhere remote_procs Core.eval(Core.Main, $expr)
     verbosity > 0 && @info "Finished!"
     return nothing
 end

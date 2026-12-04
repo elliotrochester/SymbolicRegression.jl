@@ -121,6 +121,8 @@ struct RuntimeOptions{PARALLELISM,DIM_OUT,RETURN_STATE,LOGGER,EXTERNAL_STOP} <:
     dim_out::Val{DIM_OUT}
     return_state::Val{RETURN_STATE}
     run_id::String
+    cycle_schedule::Union{Vector{Int},Nothing}
+    phase_iterations::Union{Vector{Int},Nothing}
 end
 @unstable @inline function Base.getproperty(
     roptions::RuntimeOptions{P,D,R}, name::Symbol
@@ -157,6 +159,8 @@ end
     v_dim_out::Val{DIM_OUT}=Val(nothing),
     logger=nothing,
     external_stop=nothing,
+    cycle_schedule::Union{AbstractVector,Tuple,Nothing}=nothing,
+    phase_iterations::Union{AbstractVector,Tuple,Nothing}=nothing,
     # Defined from options
     options_return_state::Val{ORS}=Val(nothing),
     options_verbosity::Union{Integer,Nothing}=nothing,
@@ -166,21 +170,23 @@ end
         :multithreading
     elseif parallelism in (:multiprocessing, "multiprocessing")
         :multiprocessing
+    elseif parallelism in (:hybrid, "hybrid")
+        :hybrid
     elseif parallelism in (:serial, "serial")
         :serial
     else
         error(
             "Invalid parallelism mode: $parallelism. " *
-            "You must choose one of :multithreading, :multiprocessing, or :serial.",
+            "You must choose one of :multithreading, :multiprocessing, :hybrid, or :serial.",
         )
         :serial
     end
     if concurrency in (:multithreading, :serial)
         !isnothing(numprocs) && error(
-            "`numprocs` should not be set when using `parallelism=$(parallelism)`. Please use `:multiprocessing`.",
+            "`numprocs` should not be set when using `parallelism=$(parallelism)`. Please use `:multiprocessing` or `:hybrid`.",
         )
         !isnothing(procs) && error(
-            "`procs` should not be set when using `parallelism=$(parallelism)`. Please use `:multiprocessing`.",
+            "`procs` should not be set when using `parallelism=$(parallelism)`. Please use `:multiprocessing` or `:hybrid`.",
         )
     end
     !isnothing(verbosity) &&
@@ -230,7 +236,7 @@ end
     )
     _run_id = @something(run_id, generate_run_id())
 
-    exeflags = if concurrency == :multiprocessing && isnothing(procs)
+    exeflags = if concurrency in (:multiprocessing, :hybrid) && isnothing(procs)
         heap_size_hint_in_megabytes = floor(
             Int,
             (@something(heap_size_hint_in_bytes, (Sys.free_memory() / _numprocs))) / 1024^2,
@@ -244,10 +250,14 @@ end
         ``
     end
 
+    _cycle_schedule, _phase_iterations, _niterations = _resolve_cycle_schedule(
+        niterations, cycle_schedule, phase_iterations
+    )
+
     return RuntimeOptions{
         concurrency,dim_out,_return_state,typeof(logger),typeof(external_stop)
     }(
-        niterations,
+        _niterations,
         _numprocs,
         procs,
         _addprocs_function,
@@ -263,6 +273,8 @@ end
         Val(dim_out),
         Val(_return_state),
         _run_id,
+        _cycle_schedule,
+        _phase_iterations,
     )
 end
 
@@ -287,8 +299,91 @@ function next_worker(worker_assignment::WorkerAssignments, procs::Vector{Int})::
     return least_busy_worker
 end
 
+@unstable function _resolve_cycle_schedule(
+    niterations::Int,
+    cycle_schedule::Union{AbstractVector,Tuple,Nothing},
+    phase_iterations::Union{AbstractVector,Tuple,Nothing},
+)::Tuple{Union{Vector{Int},Nothing},Union{Vector{Int},Nothing},Int}
+    if isnothing(cycle_schedule)
+        if !isnothing(phase_iterations)
+            throw(ArgumentError("`phase_iterations` requires `cycle_schedule` to be specified."))
+        end
+        return (nothing, nothing, niterations)
+    end
+    _sched = Int[Int(c) for c in cycle_schedule]
+    isempty(_sched) && throw(ArgumentError("`cycle_schedule` must not be empty."))
+    all(>(0), _sched) || throw(ArgumentError("All entries in `cycle_schedule` must be > 0."))
+    if !isnothing(phase_iterations)
+        _piters = Int[Int(p) for p in phase_iterations]
+        length(_piters) == length(_sched) || throw(
+            ArgumentError("`phase_iterations` length must match `cycle_schedule` length.")
+        )
+        all(>=(0), _piters) || throw(ArgumentError("All entries in `phase_iterations` must be >= 0."))
+        return (_sched, _piters, sum(_piters))
+    elseif niterations == 0
+        return (_sched, zeros(Int, length(_sched)), 0)
+    else
+        inv_sum = sum(1.0 / Float64(c) for c in _sched)
+        cycles_per_phase = Float64(niterations) / inv_sum
+        _piters = Int[max(1, round(Int, cycles_per_phase / Float64(c))) for c in _sched]
+        return (_sched, _piters, sum(_piters))
+    end
+end
+
+@unstable @inline get_cycle_schedule(::AbstractRuntimeOptions) = nothing
+@unstable @inline get_cycle_schedule(ropt::RuntimeOptions) = ropt.cycle_schedule
+@unstable @inline get_phase_iterations(::AbstractRuntimeOptions) = nothing
+@unstable @inline get_phase_iterations(ropt::RuntimeOptions) = ropt.phase_iterations
+
+function query_proc_capacities(procs::Vector{Int}, parallelism)::Dict{Int,Int}
+    capacities = Dict{Int,Int}()
+    if parallelism == :hybrid
+        my_pid = Distributed.myid()
+        for pid in procs
+            cap = if pid == my_pid
+                Threads.nthreads()
+            else
+                Int(remotecall_fetch(Threads.nthreads, pid))
+            end
+            capacities[pid] = max(1, cap)
+        end
+    else
+        for pid in procs
+            capacities[pid] = 1
+        end
+    end
+    return capacities
+end
+
+function next_worker_hybrid(
+    procs::Vector{Int},
+    active_jobs::Dict{Int,Int},
+    proc_capacities::Dict{Int,Int},
+)::Int
+    best_proc = first(procs)
+    best_cap = max(1, get(proc_capacities, best_proc, 1))
+    best_load = get(active_jobs, best_proc, 0) / best_cap
+    for idx in 2:length(procs)
+        proc = procs[idx]
+        cap = max(1, get(proc_capacities, proc, 1))
+        load = get(active_jobs, proc, 0) / cap
+        if (load < best_load) || (load == best_load && cap > best_cap)
+            best_proc = proc
+            best_cap = cap
+            best_load = load
+        end
+    end
+    return best_proc
+end
+
 function assign_next_worker!(
-    worker_assignment::WorkerAssignments; pop, out, parallelism, procs
+    worker_assignment::WorkerAssignments;
+    pop,
+    out,
+    parallelism,
+    procs,
+    active_jobs::Union{Dict{Int,Int},Nothing}=nothing,
+    proc_capacities::Union{Dict{Int,Int},Nothing}=nothing,
 )::Int
     if parallelism == :multiprocessing
         worker_idx = get(
@@ -296,9 +391,36 @@ function assign_next_worker!(
         )
         worker_assignment[(out, pop)] = worker_idx
         return worker_idx
+    elseif parallelism == :hybrid
+        worker_idx = if active_jobs !== nothing && proc_capacities !== nothing
+            next_worker_hybrid(procs, active_jobs, proc_capacities)
+        else
+            next_worker(worker_assignment, procs)
+        end
+        worker_assignment[(out, pop)] = worker_idx
+        if active_jobs !== nothing
+            active_jobs[worker_idx] = get(active_jobs, worker_idx, 0) + 1
+        end
+        return worker_idx
     else
         return 0
     end
+end
+
+function release_worker!(
+    worker_assignment::WorkerAssignments,
+    active_jobs::Dict{Int,Int};
+    pop,
+    out,
+    parallelism,
+)::Nothing
+    if parallelism == :hybrid
+        prev_worker = get(worker_assignment, (out, pop), 0)
+        if prev_worker != 0 && haskey(active_jobs, prev_worker)
+            active_jobs[prev_worker] = max(0, active_jobs[prev_worker] - 1)
+        end
+    end
+    return nothing
 end
 
 const DefaultWorkerOutputType{P,H,TR<:MaybeTrace,S<:Tuple} = Tuple{P,H,TR,Float64,S}
@@ -323,7 +445,24 @@ function spawn_encoded_result(f, worker::Int, ::Type{R})::Task where {R}
     )::R
 end
 
+function run_encoded_result_threaded(
+    encoded_f::Vector{UInt8}, ::Type{R}
+)::Vector{UInt8} where {R}
+    return fetch(
+        Threads.@spawn serialize_to_bytes(
+            Base.invokelatest(deserialize_from_bytes(encoded_f))::R
+        )
+    )::Vector{UInt8}
+end
+
+function spawn_encoded_result_threaded(f, worker::Int, ::Type{R})::Task where {R}
+    return Threads.@spawn deserialize_from_bytes(
+        remotecall_fetch(run_encoded_result_threaded, worker, serialize_to_bytes(f), R)
+    )::R
+end
+
 const WORKER_COPIES = Dict{UInt64,Any}()
+const WORKER_COPIES_LOCK = ReentrantLock()
 const WORKER_COPY_COUNTER = Threads.Atomic{UInt64}(0)
 
 struct WorkerCopy{T}
@@ -331,12 +470,16 @@ struct WorkerCopy{T}
 end
 
 function store_worker_copy!(key::UInt64, value)
-    WORKER_COPIES[key] = value
+    Base.@lock WORKER_COPIES_LOCK begin
+        WORKER_COPIES[key] = value
+    end
     return nothing
 end
 
 function delete_worker_copy!(key::UInt64)
-    delete!(WORKER_COPIES, key)
+    Base.@lock WORKER_COPIES_LOCK begin
+        delete!(WORKER_COPIES, key)
+    end
     return nothing
 end
 
@@ -359,7 +502,11 @@ function delete_on_workers(copy::WorkerCopy)
     return nothing
 end
 
-Base.fetch(c::WorkerCopy{T}) where {T} = WORKER_COPIES[c.key]::T
+function Base.fetch(c::WorkerCopy{T}) where {T}
+    return Base.@lock WORKER_COPIES_LOCK begin
+        WORKER_COPIES[c.key]::T
+    end
+end
 
 function get_worker_output_type(
     ::Val{PARALLELISM},
@@ -400,6 +547,18 @@ macro sr_spawner(job, assignments...)
                     $(worker_idx),
                     $(result_type),
                 )
+            elseif $(parallelism) == :hybrid
+                let _worker_idx = $(worker_idx)
+                    if _worker_idx == $(Distributed).myid()
+                        $(Threads).@spawn $(job_var)($(fetch)($(inputs_var))...)
+                    else
+                        $(spawn_encoded_result_threaded)(
+                            () -> $(job_var)($(fetch)($(inputs_var))...),
+                            _worker_idx,
+                            $(result_type),
+                        )
+                    end
+                end
             elseif $(parallelism) == :multithreading
                 $(Threads).@spawn $(job_var)($(fetch)($(inputs_var))...)
             else
@@ -883,6 +1042,8 @@ Base.@kwdef struct SearchState{
 } <: AbstractSearchState{T,L,N}
     procs::Vector{Int}
     we_created_procs::Bool
+    proc_capacities::Dict{Int,Int} = Dict{Int,Int}()
+    active_jobs::Dict{Int,Int} = Dict{Int,Int}()
     worker_inputs::WorkerInputsType
     worker_output::Vector{Vector{WorkerOutputType}}
     tasks::Vector{Vector{Task}}
@@ -1026,6 +1187,34 @@ function get_cur_maxsize(;
     else
         return options.maxsize
     end
+end
+
+"""
+    get_cur_ncycles_and_phase(; ropt, options, total_cycles, cycles_remaining)
+
+Returns `(ncycles_per_iteration, phase_idx)` for the current search progress.
+When `ropt.cycle_schedule` is `nothing`, returns `(options.ncycles_per_iteration, 0)`.
+"""
+function get_cur_ncycles_and_phase(;
+    ropt::AbstractRuntimeOptions,
+    options::AbstractOptions,
+    total_cycles::Int,
+    cycles_remaining::Int,
+)::Tuple{Int,Int}
+    sched = get_cycle_schedule(ropt)
+    piters = get_phase_iterations(ropt)
+    if isnothing(sched) || isnothing(piters)
+        return (options.ncycles_per_iteration, 0)
+    end
+    cycles_elapsed = max(0, total_cycles - cycles_remaining)
+    cum_cycles = 0
+    for phase_idx in eachindex(sched, piters)
+        cum_cycles += piters[phase_idx] * options.populations
+        if cycles_elapsed < cum_cycles
+            return (sched[phase_idx], phase_idx)
+        end
+    end
+    return (last(sched), length(sched))
 end
 
 function construct_datasets(

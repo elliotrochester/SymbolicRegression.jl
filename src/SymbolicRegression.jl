@@ -413,6 +413,8 @@ using .SearchUtilsModule:
     WorkerAssignments,
     DefaultWorkerOutputType,
     assign_next_worker!,
+    release_worker!,
+    query_proc_capacities,
     get_worker_output_type,
     worker_result_type,
     store_on_workers,
@@ -442,6 +444,9 @@ using .SearchUtilsModule:
     FrontierSaveState,
     save_frontier_if_changed!,
     get_cur_maxsize,
+    get_cur_ncycles_and_phase,
+    get_cycle_schedule,
+    get_phase_iterations,
     init_dummy_pops,
     parse_guesses,
     logging_callback!,
@@ -609,6 +614,8 @@ function equation_search(
     extra::NamedTuple=NamedTuple(),
     guesses::Union{AbstractVector,AbstractVector{<:AbstractVector},Nothing}=nothing,
     external_stop=nothing,
+    cycle_schedule::Union{AbstractVector,Tuple,Nothing}=nothing,
+    phase_iterations::Union{AbstractVector,Tuple,Nothing}=nothing,
     v_dim_out::Val{DIM_OUT}=Val(nothing),
     # Deprecated:
     multithreaded=nothing,
@@ -658,6 +665,8 @@ function equation_search(
         progress=progress,
         guesses=guesses,
         external_stop=external_stop,
+        cycle_schedule=cycle_schedule,
+        phase_iterations=phase_iterations,
         v_dim_out=Val(DIM_OUT),
     )
 end
@@ -798,7 +807,7 @@ end
     tasks = [Task[] for j in 1:nout]
     # Set up a channel to send finished populations back to head node
     channels = [[Channel(1) for i in 1:(options.populations)] for j in 1:nout]
-    (procs, we_created_procs) = if ropt.parallelism == :multiprocessing
+    (procs, we_created_procs) = if ropt.parallelism in (:multiprocessing, :hybrid)
         configure_workers(;
             procs=ropt.init_procs,
             ropt.numprocs,
@@ -818,7 +827,12 @@ end
     else
         Int[], false
     end
-    worker_inputs = if ropt.parallelism == :multiprocessing
+    proc_capacities = query_proc_capacities(procs, ropt.parallelism)
+    active_jobs = Dict{Int,Int}(pid => 0 for pid in procs)
+    if ropt.parallelism == :hybrid && ropt.verbosity > 0
+        @info "Hybrid cluster worker thread capacities: $(proc_capacities) (total=$(sum(values(proc_capacities))) threads)"
+    end
+    worker_inputs = if ropt.parallelism in (:multiprocessing, :hybrid)
         store_on_workers((datasets, options), procs)
     else
         nothing
@@ -862,6 +876,8 @@ end
     }(;
         procs=procs,
         we_created_procs=we_created_procs,
+        proc_capacities=proc_capacities,
+        active_jobs=active_jobs,
         worker_inputs=worker_inputs,
         worker_output=worker_output,
         tasks=tasks,
@@ -922,7 +938,13 @@ function _initialize_search!(
 
     for j in 1:nout, i in 1:(options.populations)
         worker_idx = assign_next_worker!(
-            state.worker_assignment; out=j, pop=i, parallelism=ropt.parallelism, state.procs
+            state.worker_assignment;
+            out=j,
+            pop=i,
+            parallelism=ropt.parallelism,
+            procs=state.procs,
+            active_jobs=state.active_jobs,
+            proc_capacities=state.proc_capacities,
         )
         saved_pop = load_saved_population(saved_state; out=j, pop=i)
         new_pop = let
@@ -1018,11 +1040,12 @@ function _warmup_search!(
     end
 
     nout = length(datasets)
+    total_cycles = ropt.niterations * options.populations
     for j in 1:nout, i in 1:(options.populations)
         check_external_stop(ropt) && break
         cur_maxsize = state.cur_maxsizes[j]
-        worker_idx = assign_next_worker!(
-            state.worker_assignment; out=j, pop=i, parallelism=ropt.parallelism, state.procs
+        cur_ncycles, _ = get_cur_ncycles_and_phase(;
+            ropt, options, total_cycles, cycles_remaining=state.cycles_remaining[j]
         )
 
         PopType = eltype(eltype(state.last_pops))
@@ -1037,8 +1060,24 @@ function _warmup_search!(
             TraceStateType,
             WorkerPluginStatesType,
         )
+        release_worker!(
+            state.worker_assignment,
+            state.active_jobs;
+            out=j,
+            pop=i,
+            parallelism=ropt.parallelism,
+        )
+        worker_idx = assign_next_worker!(
+            state.worker_assignment;
+            out=j,
+            pop=i,
+            parallelism=ropt.parallelism,
+            procs=state.procs,
+            active_jobs=state.active_jobs,
+            proc_capacities=state.proc_capacities,
+        )
 
-        updated_pop = let verbosity = ropt.verbosity
+        updated_pop = let verbosity = ropt.verbosity, cur_ncycles = cur_ncycles
             @sr_spawner(
                 (datasets, options) -> _dispatch_s_r_cycle(
                     in_pop,
@@ -1049,6 +1088,7 @@ function _warmup_search!(
                     iteration=0,
                     verbosity,
                     cur_maxsize,
+                    cur_ncycles,
                     plugin_states=worker_plugin_states,
                 ),
                 inputs = something(state.worker_inputs, (datasets, options)),
@@ -1069,6 +1109,10 @@ function _main_search_loop!(
 ) where {T,L,N}
     ropt.verbosity > 0 && @info "Started!"
     nout = length(datasets)
+    current_phases = [1 for _ in 1:nout]
+    if get_cycle_schedule(ropt) !== nothing && ropt.verbosity > 0
+        @info "Pulse cycle schedule active: cycles=$(get_cycle_schedule(ropt)), phase_iterations=$(get_phase_iterations(ropt)) (total_iterations=$(ropt.niterations))"
+    end
     frontier_saves =
         options.save_to_file ? map(FrontierSaveState, state.halls_of_fame) : nothing
 
@@ -1089,7 +1133,7 @@ function _main_search_loop!(
     print_every_n_seconds = 5
     equation_speed = Float32[]
 
-    if ropt.parallelism in (:multiprocessing, :multithreading)
+    if ropt.parallelism in (:multiprocessing, :multithreading, :hybrid)
         for j in 1:nout, i in 1:(options.populations)
             # Start listening for each population to finish:
             t = @filtered_async put!(state.channels[j][i], fetch(state.worker_output[j][i]))
@@ -1113,14 +1157,14 @@ function _main_search_loop!(
         j, i = state.task_order[kappa]
 
         # Check if error on population:
-        if ropt.parallelism in (:multiprocessing, :multithreading)
+        if ropt.parallelism in (:multiprocessing, :multithreading, :hybrid)
             if istaskfailed(state.tasks[j][i])
                 fetch(state.tasks[j][i])
                 error("Task failed for population")
             end
         end
         # Non-blocking check if a population is ready:
-        population_ready = if ropt.parallelism in (:multiprocessing, :multithreading)
+        population_ready = if ropt.parallelism in (:multiprocessing, :multithreading, :hybrid)
             # TODO: Implement type assertions based on parallelism.
             isready(state.channels[j][i])
         else
@@ -1136,7 +1180,7 @@ function _main_search_loop!(
             (cur_pop, best_seen, cur_trace, cur_num_evals, returned_plugin_states) =
                 if ropt.parallelism in
                     (
-                    :multiprocessing, :multithreading
+                    :multiprocessing, :multithreading, :hybrid
                 )
                     take!(
                         state.channels[j][i]
@@ -1149,6 +1193,13 @@ function _main_search_loop!(
                     typeof(state.trace_prototype),
                     eltype(eltype(state.worker_plugin_states)),
                 }
+            release_worker!(
+                state.worker_assignment,
+                state.active_jobs;
+                out=j,
+                pop=i,
+                parallelism=ropt.parallelism,
+            )
             state.last_pops[j][i] = copy(cur_pop)
             state.best_sub_pops[j][i] = best_sub_pop(cur_pop; topn=options.topn)
             write_trace(cur_trace, options.tracing_file)
@@ -1209,12 +1260,26 @@ function _main_search_loop!(
 
             state.cycles_remaining[j] -= 1
             if state.cycles_remaining[j] > 0 && !check_external_stop(ropt)
+                total_cycles = ropt.niterations * options.populations
+                cur_ncycles, new_phase = get_cur_ncycles_and_phase(;
+                    ropt, options, total_cycles, cycles_remaining=state.cycles_remaining[j]
+                )
+                if new_phase != 0 && new_phase != current_phases[j]
+                    current_phases[j] = new_phase
+                    if ropt.verbosity > 0
+                        sched = get_cycle_schedule(ropt)
+                        piters = get_phase_iterations(ropt)
+                        @info "Entering pulse phase $(new_phase)/$(length(sched)) (output=$(j)): ncycles_per_iteration=$(cur_ncycles), phase_iterations=$(piters[new_phase])"
+                    end
+                end
                 worker_idx = assign_next_worker!(
                     state.worker_assignment;
                     out=j,
                     pop=i,
                     parallelism=ropt.parallelism,
-                    state.procs,
+                    procs=state.procs,
+                    active_jobs=state.active_jobs,
+                    proc_capacities=state.proc_capacities,
                 )
                 iteration = next_trace_iteration(cur_trace)
 
@@ -1234,6 +1299,7 @@ function _main_search_loop!(
                         iteration = iteration,
                         verbosity = ropt.verbosity,
                         cur_maxsize = cur_maxsize,
+                        cur_ncycles = cur_ncycles,
                         worker_idx = worker_idx
 
                         @sr_spawner(
@@ -1246,6 +1312,7 @@ function _main_search_loop!(
                                 iteration,
                                 verbosity,
                                 cur_maxsize,
+                                cur_ncycles,
                                 plugin_states=worker_plugin_states,
                             ),
                             inputs = something(state.worker_inputs, (datasets, options)),
@@ -1254,13 +1321,11 @@ function _main_search_loop!(
                             result_type = worker_result_type(state)
                         )
                     end
-                if ropt.parallelism in (:multiprocessing, :multithreading)
+                if ropt.parallelism in (:multiprocessing, :multithreading, :hybrid)
                     state.tasks[j][i] = @filtered_async put!(
                         state.channels[j][i], fetch(state.worker_output[j][i])
                     )
                 end
-
-                total_cycles = ropt.niterations * options.populations
                 state.cur_maxsizes[j] = get_cur_maxsize(;
                     options, total_cycles, cycles_remaining=state.cycles_remaining[j]
                 )
@@ -1354,9 +1419,9 @@ function _tear_down!(
     options::AbstractOptions,
 )
     close_reader!(state.stdin_reader)
-    if ropt.parallelism in (:multiprocessing, :multithreading)
+    if ropt.parallelism in (:multiprocessing, :multithreading, :hybrid)
         outputs = Iterators.flatten(state.worker_output)
-        if ropt.parallelism == :multiprocessing
+        if ropt.parallelism in (:multiprocessing, :hybrid)
             timedwait(() -> all(istaskdone, outputs), 5.0; pollint=0.01)
         else
             for output in outputs
@@ -1369,10 +1434,13 @@ function _tear_down!(
             return on_search_end!(pstate, plugin, state, datasets[j], options, ropt)
         end
     end
-    if ropt.parallelism == :multiprocessing
+    if ropt.parallelism in (:multiprocessing, :hybrid)
         # TODO: We should unwrap the error monitors here
         delete_on_workers(state.worker_inputs)
-        state.we_created_procs && rmprocs(state.procs)
+        if state.we_created_procs
+            remote_procs = filter(!=(Distributed.myid()), state.procs)
+            !isempty(remote_procs) && rmprocs(remote_procs)
+        end
     end
     drain_external_stop!(ropt)
     return nothing
@@ -1405,6 +1473,7 @@ end
     iteration::Int,
     verbosity,
     cur_maxsize::Int,
+    cur_ncycles::Int=options.ncycles_per_iteration,
     plugin_states::Tuple,
 ) where {T,L,N}
     trace = new_trace(options)
@@ -1413,7 +1482,7 @@ end
     out_pop, best_seen, evals_from_cycle = s_r_cycle(
         dataset,
         in_pop,
-        options.ncycles_per_iteration,
+        cur_ncycles,
         cur_maxsize;
         verbosity=verbosity,
         options=options,
